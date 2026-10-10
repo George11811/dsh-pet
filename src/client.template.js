@@ -92,6 +92,8 @@ window.__ModuleLoader__.load({
         // 待回答问题（方案 B）：题目挂上来时说 answering，用户点了选项说 answered。
         answering: ['选一个嘛，我帮你回', '这题要你点一下：{q}', '你选哪个？我这就去答', '决定权在你手上'],
         answered: ['好，我回了！', '收到，就这个', '答完啦，继续干活', '嗯，我替你点了'],
+        approving: ['有个操作要我点头', '这个得你批准：{q}', '它想动一下你的机器，放行吗', '来，点一下允许'],
+        approved: ['放行！', '好，我批准了', '让它跑吧', '嗯，允许一次'],
       },
       en: {
         sleep: ['Zzz… (pretending to work)', 'Dont wake me, I am aligning requirements with Morpheus', 'Sleep is the best performance optimization', 'Five more minutes, then I write code'],
@@ -134,6 +136,8 @@ window.__ModuleLoader__.load({
         muse: ['{n} sessions are keeping me company', 'You look good writing code', 'Take a break? Drink some water', 'I have been watching you'],
         answering: ['Pick one, I will send it', 'This one is yours: {q}', 'Which one? I will answer for you', 'The call is yours'],
         answered: ['Done, sent it', 'Got it, that one', 'Answered, back to work', 'There, I clicked it for you'],
+        approving: ['Something needs your nod', 'This one needs approval: {q}', 'It wants to touch your machine', 'Give it a yes'],
+        approved: ['Green light!', 'Approved', 'Let it run', 'Allowed once'],
       },
     }
     const DEFAULT_PREFS = { x: 26, y: 104, size: 160, hidden: false, rate: 'calm', talk: true }
@@ -330,6 +334,11 @@ window.__ModuleLoader__.load({
         answerCollapse: '收起',
         answerSubmit: '确定',
         answerCustom: '自己填',
+        approveTitle: '请求权限',
+        approveEscalation: '请求越权执行',
+        approveReject: '拒绝',
+        approveAllow: '允许一次',
+        approveGoTo: '去会话',
         answerCustomTitle: '光标送进官方卡片的「自己填」输入框；不在这个会话就先切到那道题所在的会话',
       },
       en: {
@@ -409,6 +418,11 @@ window.__ModuleLoader__.load({
         answerCollapse: 'Hide',
         answerSubmit: 'Send',
         answerCustom: 'Type it',
+        approveTitle: 'Permission',
+        approveEscalation: 'requests privileged execution',
+        approveReject: 'Reject',
+        approveAllow: 'Allow once',
+        approveGoTo: 'Open',
         answerCustomTitle: "Put the caret in the official card's own answer field, switching to that conversation if needed",
       },
     }
@@ -537,6 +551,8 @@ window.__ModuleLoader__.load({
       attention: 'plead',
       answering: 'plead',
       answered: 'happy',
+      approving: 'plead',
+      approved: 'proud',
       done: 'happy',
       notify: 'happy',
     }
@@ -847,7 +863,7 @@ window.__ModuleLoader__.load({
      * 桥是模块级的单槽（只有一条鱼、一次只接一题）：apply() 里的 handler 写，
      * FishPet 读，两边生命周期互不相干。
      */
-    const QUESTIONS = {
+    const PENDING = {
       /** 当前挂着的一题；null = 没有。 */
       state: null,
       listeners: new Set(),
@@ -885,7 +901,7 @@ window.__ModuleLoader__.load({
      * 多题、计划审批、没有选项的自由问答、宠物被藏起来 —— 全部原样交给官方卡片。
      */
     function petCanAnswer(request) {
-      if (QUESTIONS.hidden) return false
+      if (PENDING.hidden) return false
       const questions = request && Array.isArray(request.questions) ? request.questions : []
       if (questions.length !== 1) return false
       const question = questions[0]
@@ -942,25 +958,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** 转义进 CSS 选择器的 key（官方 key 形如 `question:3` / `approval:2`）。 */
+    function escapeKey(key) {
+      return String(key).replace(/["\\]/g, '\\$&')
+    }
+
     /**
-     * 「自己填」：把光标直接送进官方卡片那个自定义输入框。
-     *
-     * 官方卡片的根节点带 `data-question-key="<pending.key>"`，它的「自己填」就是
-     * 卡片里唯一的 textarea —— 所以按 we 手上这条 pending 的 key 定位过去就行，
-     * 比把光标丢到会话主输入框更准（后者会让人以为要发聊天消息）。
-     * 够不着（卡片被最小化 / 会话没开着 / 没有 DOM）就退回聚焦会话输入框。
+     * 官方卡片里那个焦点目标的选择器。
+     *   问答：卡片里唯一的 textarea —— 它的「自己填」输入框；
+     *   审批：卡片正文（`data-approval-scroll`，tabIndex=0）。
+     * 根节点上分别是 `data-question-key` / `data-approval-key`，值就是 pending.key。
      */
-    /** 按 pending.key 找到官方卡片里的自定义 textarea 并聚焦；找不到（没渲染 / 被最小化）返回 false。 */
-    function focusOfficialField(pending) {
+    function officialFocusSelector(pending) {
+      const key = pending && typeof pending.key === 'string' ? pending.key : ''
+      if (key === '') return ''
+      return pending.kind === 'approval'
+        ? `[data-approval-key="${escapeKey(key)}"] [data-approval-scroll]`
+        : `[data-question-key="${escapeKey(key)}"] textarea`
+    }
+
+    /** 按选择器找到官方卡片里的焦点目标并聚焦；找不到（没渲染 / 被最小化）返回 false。 */
+    function focusInOfficialCard(selector) {
       try {
-        const key = pending && typeof pending.key === 'string' ? pending.key : ''
-        if (typeof document === 'undefined' || key === '') return false
-        // key 是官方生成的 `question:<n>`；转义掉选择器里有特殊含义的字符，别让整段炸掉。
-        const card = document.querySelector(`[data-question-key="${key.replace(/["\\]/g, '\\$&')}"]`)
-        const field = card && typeof card.querySelector === 'function' ? card.querySelector('textarea') : null
-        if (!field || typeof field.focus !== 'function') return false
-        if (typeof field.scrollIntoView === 'function') field.scrollIntoView({ block: 'nearest' })
-        field.focus()
+        if (typeof document === 'undefined' || selector === '') return false
+        const target = document.querySelector(selector)
+        if (!target || typeof target.focus !== 'function') return false
+        if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' })
+        target.focus()
         return true
       } catch {
         return false
@@ -993,8 +1017,9 @@ window.__ModuleLoader__.load({
      * 只有**真把光标送到了**才回调 onFocused（用来收起宠物卡）——
      * 什么都没送到就把卡留着，免得人一脸问号。
      */
-    function focusCustomAnswer(ctx, owner, pending, sessionId, onFocused) {
-      if (focusOfficialField(pending)) {
+    function focusOfficialTarget(ctx, owner, pending, sessionId, onFocused) {
+      const selector = officialFocusSelector(pending)
+      if (focusInOfficialCard(selector)) {
         onFocused()
         return
       }
@@ -1004,7 +1029,7 @@ window.__ModuleLoader__.load({
       }
       let attempts = 0
       const retry = () => {
-        if (focusOfficialField(pending)) {
+        if (focusInOfficialCard(selector)) {
           onFocused()
           return
         }
@@ -1070,7 +1095,7 @@ window.__ModuleLoader__.load({
 
       // 不接的题（多题 / plan-review / 没选项 / 宠物藏着 / 已经挂着一题 / 认不出会话）交回官方。
       if (!petCanAnswer(request)) return official
-      if (QUESTIONS.state !== null && QUESTIONS.state.settled !== true) return official
+      if (PENDING.state !== null && PENDING.state.settled !== true) return official
       if (sessionId === undefined) return official
 
       const pending = pendingQuestionOf(uiSession, sessionId)
@@ -1078,51 +1103,140 @@ window.__ModuleLoader__.load({
       if (!looksLikeOurQuestion(pending, request.questions)) return official
 
       const question = request.questions[0]
-      const slot = {
-        key: `${sessionId}#${question.id}`,
-        sessionId,
+      const slot = attachSlot(ctx, owner, pending, sessionId, {
+        kind: 'question',
         question,
         multi: question.multiSelect === true,
+        /** 点选项 = 替官方提交答案。 */
+        choose(selected) {
+          slot.submit({
+            answers: [{ id: question.id, selected: Array.isArray(selected) ? selected : [String(selected)] }],
+          })
+        },
+        /** 「自己填」：光标送进官方卡片的输入框（必要时先把这道题所在会话切到前台）。 */
+        focusCustom() {
+          slot.focusOfficial()
+        },
+      })
+
+      return official
+    }
+
+    /**
+     * 把官方那条待回应互动挂到桥上给组件渲染（问答 / 审批共用）。
+     *
+     * view 里是「这一条怎么显示、怎么提交」；这里负责公共部分：
+     *   · 点一下就调官方 PendingQuestion / PendingApproval 的 answer() —— 官方卡片自己撤
+     *     （它自己的 finally 会 remove），结果由官方那条路回 Host，载荷只有一个来源；
+     *   · 官方那边先结束（用户点了官方卡片 / 请求被撤销）→ 宠物这张卡也一起收；
+     *   · 「收起 / 去会话」只收宠物这边，绝不撤销用户正在处理的请求。
+     *
+     * @param view 展示字段 + 提交方法（question: question/multi/choose；approval: toolName/reason/decide）
+     * @returns 挂上去的 slot
+     */
+    function attachSlot(ctx, owner, pending, sessionId, view) {
+      const slot = {
+        ...view,
+        key: `${sessionId}#${pending.key}`,
+        sessionId,
         pending,
         settled: false,
-        /** 点选项 = 替官方提交答案：官方卡片会自己撤，答案也由官方那条路回给 Host。 */
-        answer(selected) {
+        /** 替官方提交（问答给 selected[]，审批给 'allowed-once' / 'rejected'）。 */
+        submit(payload) {
           if (this.settled) return
           this.settled = true
-          QUESTIONS.publishIf(this, null)
-          const payload = {
-            answers: [{ id: question.id, selected: Array.isArray(selected) ? selected : [String(selected)] }],
-          }
+          PENDING.publishIf(this, null)
           try {
-            // 已经结束的题再答一次会 reject（finish() 抛），挂上 catch 免得变成未处理拒绝。
+            // 已经结束的请求再答一次会 reject（finish() 抛），挂上 catch 免得变成未处理拒绝。
             const result = this.pending.answer(payload)
             if (result && typeof result.catch === 'function') {
-              result.catch((error) => console.error('dsh-fish-pet: pending question answer failed', error))
+              result.catch((error) => console.error('dsh-fish-pet: pending answer failed', error))
             }
           } catch (error) {
-            console.error('dsh-fish-pet: pending question answer failed', error)
+            console.error('dsh-fish-pet: pending answer failed', error)
           }
         },
-        /** 「收起」/「自己填」：只收宠物这张卡；官方那一题继续挂着等用户。 */
+        /** 「收起」：只收宠物这张卡；官方那一条继续挂着等用户。 */
         dismiss() {
           if (this.settled) return
           this.settled = true
-          QUESTIONS.publishIf(this, null)
+          PENDING.publishIf(this, null)
         },
-        /** 「自己填」：光标送进官方卡片的自定义输入框（必要时先把这道题所在会话切到前台）。 */
-        focusCustom() {
-          focusCustomAnswer(ctx, owner, pending, sessionId, () => this.dismiss())
+        /** 「自己填 / 去会话」：把用户送到官方卡片里的焦点目标（必要时先切会话）。 */
+        focusOfficial() {
+          focusOfficialTarget(ctx, owner, pending, sessionId, () => this.dismiss())
         },
       }
 
-      QUESTIONS.publish(slot)
+      PENDING.publish(slot)
       // 官方那边先结束（用户点了官方卡片 / 请求被撤销）：宠物这张卡也撤掉。
       const clear = () => {
         slot.settled = true
-        QUESTIONS.publishIf(slot, null)
+        PENDING.publishIf(slot, null)
       }
       const settled = pending.result
       if (settled && typeof settled.then === 'function') settled.then(clear, clear)
+      return slot
+    }
+
+    /** 审批我们接哪些？得有工具名可显示，宠物没藏起来。 */
+    function petCanApprove(request) {
+      if (PENDING.hidden) return false
+      return typeof request?.toolName === 'string' && request.toolName !== ''
+    }
+
+    /** 确认这条 pending 就是我们这次的审批（别把问答那条当成审批）。 */
+    function looksLikeOurApproval(pending, request) {
+      if (!pending || pending.questions !== undefined) return false
+      if (pending.kind !== undefined && pending.kind !== 'approval') return false
+      return pending.toolName === request.toolName
+    }
+
+    /**
+     * 接住一条 approval/request（请求权限）。
+     *
+     * 和问答同一套打法：先 next() 让官方审批卡片照常登记，再把这条 PendingApproval
+     * 挂到宠物这边渲染 —— 点「允许一次 / 拒绝」就是替官方 answer('allowed-once' | 'rejected')，
+     * 官方卡片自己撤，决定由官方那条路回 Host。
+     *
+     * @param ctx 客户端 context
+     * @param owner 瀑布里的 this（agent scope）
+     * @param request { toolName, callId?, reason?, signal? }
+     * @param next 交给下一个应答者（官方审批卡片）
+     * @returns 官方那条路的结果，原样透传
+     */
+    function approveWithPet(ctx, owner, request, next) {
+      const uiSession = ctx && typeof ctx.get === 'function' ? ctx.get('uiSession') : undefined
+      const sessionId = sessionOf(ctx, owner)
+      // 调 next() 之前先记下这个会话原有的互动：调完之后「多出来的那个」才是我们这条。
+      const before = sessionId === undefined ? null : pendingQuestionOf(uiSession, sessionId)
+
+      const downstream = typeof next === 'function' ? next() : null
+      if (downstream !== null && typeof downstream.catch === 'function') downstream.catch(() => {})
+      const official =
+        downstream === null
+          ? Promise.reject(new Error('dsh-fish-pet: approval/request arrived without next()'))
+          : Promise.resolve(downstream)
+
+      // 不接的（没工具名 / 宠物藏着 / 已经挂着一条 / 认不出会话）交回官方。
+      if (!petCanApprove(request)) return official
+      if (PENDING.state !== null && PENDING.state.settled !== true) return official
+      if (sessionId === undefined) return official
+
+      const pending = pendingQuestionOf(uiSession, sessionId)
+      if (pending === null || pending === before) return official
+      if (!looksLikeOurApproval(pending, request)) return official
+
+      attachSlot(ctx, owner, pending, sessionId, {
+        kind: 'approval',
+        toolName: request.toolName,
+        reason: typeof request.reason === 'string' ? request.reason : '',
+        /** 允许一次 / 拒绝：替官方提交决定。 */
+        decide(outcome) {
+          slot.submit(outcome)
+        },
+      })
+      const slot = PENDING.state
 
       return official
     }
@@ -1177,8 +1291,8 @@ window.__ModuleLoader__.load({
       const [picked, setPicked] = React.useState([])
       void questionSeq
       // handler 在 request 到达那一刻读这个标记：藏起来就整题交给官方。
-      QUESTIONS.hidden = prefs.hidden
-      const pendingQuestion = QUESTIONS.state
+      PENDING.hidden = prefs.hidden
+      const pendingQuestion = PENDING.state
       const questionKey = pendingQuestion === null ? '' : pendingQuestion.key
       const pickedKeyRef = React.useRef('')
       if (pickedKeyRef.current !== questionKey) {
@@ -1283,11 +1397,11 @@ window.__ModuleLoader__.load({
 
       // 待回答问题：桥上换了题就重渲染（真实 React 靠订阅，命令行冒烟测试靠重画）。
       React.useEffect(() => {
-        const off = QUESTIONS.subscribe(() => setQuestionSeq((n) => n + 1))
+        const off = PENDING.subscribe(() => setQuestionSeq((n) => n + 1))
         return () => {
           off()
           // 组件没了（插件停用/整页卸载）：只收宠物这张卡，官方那一题照旧。
-          QUESTIONS.dismissActive()
+          PENDING.dismissActive()
         }
       }, [])
 
@@ -1301,8 +1415,12 @@ window.__ModuleLoader__.load({
         }
         if (announcedQuestionRef.current === questionKey) return
         announcedQuestionRef.current = questionKey
-        const slot = QUESTIONS.state
+        const slot = PENDING.state
         if (slot === null) return
+        if (slot.kind === 'approval') {
+          speak('approving', { force: true, vars: { q: slot.toolName } })
+          return
+        }
         speak('answering', { force: true, vars: { q: String(slot.question.question).slice(0, 16) } })
       }, [questionKey, speak])
 
@@ -1310,8 +1428,16 @@ window.__ModuleLoader__.load({
       const answerQuestion = (slot, selected) => {
         if (slot === null || slot.settled) return
         setPicked([])
-        slot.answer(selected)
+        slot.choose(selected)
         speak('answered', { force: true })
+      }
+
+      /** 审批：替官方提交决定（'allowed-once' / 'rejected'），官方卡片会自己撤。 */
+      const answerApproval = (slot, outcome) => {
+        if (slot === null || slot.settled) return
+        setPicked([])
+        slot.decide(outcome)
+        speak('approved', { force: true })
       }
 
       // 说明说完就收起来；台词越长挂得越久。
@@ -2039,39 +2165,40 @@ window.__ModuleLoader__.load({
       }
 
       // ── 答题卡（方案 B）：官方卡片照常在会话里挂着，这边只是「点一下更快」。 ──
+      const isApproval = pendingQuestion !== null && pendingQuestion.kind === 'approval'
       const questionOptions =
-        pendingQuestion === null
+        pendingQuestion === null || isApproval
           ? []
           : pendingQuestion.question.options.filter(
               (option) => option && typeof option.label === 'string' && option.label !== '',
             )
       const cardVertical = placeAbove ? { bottom: prefs.y + size + 6 } : { top: window.innerHeight - prefs.y + 6 }
+      /** 宠物卡片的外壳：问答蓝色描边，审批用警示色。 */
+      const pendingCardStyle = (accent) => ({
+        position: 'fixed',
+        right: clamp(prefs.x, 8, Math.max(8, window.innerWidth - 292)),
+        ...cardVertical,
+        width: 272,
+        maxHeight: 320,
+        overflowY: 'auto',
+        zIndex: 63,
+        pointerEvents: 'auto',
+        padding: 10,
+        borderRadius: 12,
+        border: `1px solid ${accent}`,
+        background: 'var(--dsw-alias-bg-overlay, rgba(255,255,255,0.97))',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+        boxShadow: '0 12px 32px rgba(0,0,0,0.30)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      })
       const answerCard =
-        pendingQuestion === null
+        pendingQuestion === null || isApproval
           ? null
           : h(
               'div',
-              {
-                style: {
-                  position: 'fixed',
-                  right: clamp(prefs.x, 8, Math.max(8, window.innerWidth - 292)),
-                  ...cardVertical,
-                  width: 272,
-                  maxHeight: 320,
-                  overflowY: 'auto',
-                  zIndex: 63,
-                  pointerEvents: 'auto',
-                  padding: 10,
-                  borderRadius: 12,
-                  border: '1px solid var(--dsw-alias-brand-primary, rgba(80,140,255,0.9))',
-                  background: 'var(--dsw-alias-bg-overlay, rgba(255,255,255,0.97))',
-                  color: 'var(--dsw-alias-label-primary, inherit)',
-                  boxShadow: '0 12px 32px rgba(0,0,0,0.30)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                },
-              },
+              { style: pendingCardStyle('var(--dsw-alias-brand-primary, rgba(80,140,255,0.9))') },
               [
                 h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
                   h('strong', { key: 'title', style: { fontSize: 12, flex: '1 1 auto' } }, t('answerTitle')),
@@ -2210,6 +2337,108 @@ window.__ModuleLoader__.load({
                   : null,
               ],
             )
+
+      /**
+       * 审批卡（approval/request）：允许一次 / 拒绝。
+       * 和问答卡同一套 —— 点了就替官方 PendingApproval 提交决定，官方卡片自己撤。
+       * 这里没有「自己填」（审批是二选一）；要看官方卡片里的工具细节就点「去会话 →」。
+       */
+      const approvalCard =
+        pendingQuestion === null || !isApproval
+          ? null
+          : h('div', { style: pendingCardStyle('var(--dsw-alias-state-warn-primary, rgba(255,170,60,0.9))') }, [
+              h('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: 6 } }, [
+                h('strong', { key: 'title', style: { fontSize: 12, flex: '1 1 auto' } }, t('approveTitle')),
+                h(
+                  'button',
+                  {
+                    key: 'goto',
+                    type: 'button',
+                    title: t('approveGoTo'),
+                    onClick: () => {
+                      // 去会话：切到这条审批所在的会话、把焦点交给官方卡片正文；
+                      // 真送到了才收卡（focusOfficial 自己回调 dismiss）。
+                      setPicked([])
+                      pendingQuestion.focusOfficial()
+                    },
+                    style: { ...buttonStyle, padding: '1px 7px' },
+                  },
+                  `${t('approveGoTo')} →`,
+                ),
+                h(
+                  'button',
+                  {
+                    key: 'collapse',
+                    type: 'button',
+                    title: t('answerCollapse'),
+                    onClick: () => pendingQuestion.dismiss(),
+                    style: { ...buttonStyle, padding: '1px 7px' },
+                  },
+                  `⌄ ${t('answerCollapse')}`,
+                ),
+              ]),
+              h('div', { key: 'body', style: { fontSize: 12, lineHeight: 1.45, wordBreak: 'break-word' } }, [
+                h(
+                  'div',
+                  {
+                    key: 'tool',
+                    style: {
+                      fontFamily: 'var(--ds-font-family-code, monospace)',
+                      fontSize: 12,
+                      wordBreak: 'break-all',
+                    },
+                  },
+                  pendingQuestion.toolName,
+                ),
+                h(
+                  'div',
+                  {
+                    key: 'reason',
+                    style: {
+                      marginTop: 2,
+                      fontSize: 10,
+                      color: 'var(--dsw-alias-label-secondary, inherit)',
+                      whiteSpace: 'pre-wrap',
+                    },
+                  },
+                  pendingQuestion.reason !== ''
+                    ? pendingQuestion.reason
+                    : `${pendingQuestion.toolName} ${t('approveEscalation')}`,
+                ),
+              ]),
+              h('div', { key: 'actions', style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } }, [
+                h(
+                  'button',
+                  {
+                    key: 'reject',
+                    type: 'button',
+                    onClick: () => answerApproval(pendingQuestion, 'rejected'),
+                    style: {
+                      ...buttonStyle,
+                      borderColor: 'var(--dsw-alias-state-error-primary, rgba(220,80,80,0.8))',
+                    },
+                  },
+                  t('approveReject'),
+                ),
+                h(
+                  'button',
+                  {
+                    key: 'allow',
+                    type: 'button',
+                    onClick: () => answerApproval(pendingQuestion, 'allowed-once'),
+                    style: {
+                      ...buttonStyle,
+                      fontWeight: 600,
+                      borderColor: 'var(--dsw-alias-state-warn-primary, rgba(255,170,60,0.9))',
+                    },
+                  },
+                  t('approveAllow'),
+                ),
+              ]),
+            ])
+
+      /** 宠物身上一次只挂一条：问答卡或审批卡。 */
+      const pendingCard = answerCard !== null ? answerCard : approvalCard
 
       const panel = h(
         'div',
@@ -2459,8 +2688,8 @@ window.__ModuleLoader__.load({
               style: buttonStyle,
               onClick: () => {
                 // 藏起来只收宠物这张卡（官方那一题不动，用户还能在会话里答）；
-                // handler 那边也读 QUESTIONS.hidden，之后不会再接新的。
-                QUESTIONS.dismissActive()
+                // handler 那边也读 PENDING.hidden，之后不会再接新的。
+                PENDING.dismissActive()
                 update({ hidden: true })
               },
             },
@@ -2592,7 +2821,7 @@ window.__ModuleLoader__.load({
         )
       }
 
-      return h(React.Fragment, null, pet, bubbleNode, panelOpen ? panel : null, answerCard)
+      return h(React.Fragment, null, pet, bubbleNode, panelOpen ? panel : null, pendingCard)
     }
 
     return {
@@ -2694,25 +2923,38 @@ window.__ModuleLoader__.load({
          * 一直拿不到就永远不登记 —— 界面没有任何变化，官方卡片那条路完全不受影响
          * （不显示、不提交，也就是「静默退化」）。
          *
-         * 返回值就是答案，所以 handler 里先 next() 让官方照常挂上等待，
-         * 再跟它赛跑（细节见 answerWithPet）。
+         * 返回值就是结果，所以 handler 里先 next() 让官方照常挂上等待，
+         * 再把官方那条 pending 互动挂到宠物这边（细节见 answerWithPet / approveWithPet）。
+         *
+         * 挂两条瀑布：
+         *   · user-questions/request  —— 提问（选项 / 自己填）
+         *   · approval/request        —— 请求权限（允许一次 / 拒绝）
+         * 必须用 function（不能用箭头函数）：remote 瀑布把 this 绑成 agent scope，
+         * 我们要拿它去 sessions.scopeOf() 认会话。
          */
-        const remoteState = { service: null, off: null }
+        const remoteHooks = {
+          'user-questions/request': function (request, next) {
+            return answerWithPet(ctx, this, request, next)
+          },
+          'approval/request': function (request, next) {
+            return approveWithPet(ctx, this, request, next)
+          },
+        }
+        const remoteState = { service: null, offs: new Map() }
         const ensureRemote = () => {
-          if (remoteState.off !== null) return true
           const service = remoteState.service || ctx.get('remote')
           if (!service || typeof service.$on !== 'function') return false
           remoteState.service = service
-          try {
-            const dispose = service.$on('user-questions/request', function (request, next) {
-              return answerWithPet(ctx, this, request, next)
-            })
-            remoteState.off = typeof dispose === 'function' ? dispose : () => {}
-            return true
-          } catch (error) {
-            console.error('dsh-fish-pet: user-questions hook failed', error)
-            return false
+          for (const event of Object.keys(remoteHooks)) {
+            if (remoteState.offs.has(event)) continue
+            try {
+              const dispose = service.$on(event, remoteHooks[event])
+              remoteState.offs.set(event, typeof dispose === 'function' ? dispose : () => {})
+            } catch (error) {
+              console.error(`dsh-fish-pet: ${event} hook failed`, error)
+            }
           }
+          return remoteState.offs.size === Object.keys(remoteHooks).length
         }
 
         ctx.effect(() => {
@@ -2728,16 +2970,16 @@ window.__ModuleLoader__.load({
           return () => {
             if (typeof off === 'function') off()
             for (const id of timers) window.clearTimeout(id)
-            if (remoteState.off !== null) {
+            for (const dispose of remoteState.offs.values()) {
               try {
-                remoteState.off()
+                dispose()
               } catch {
                 /* 已经移除过 */
               }
-              remoteState.off = null
             }
+            remoteState.offs.clear()
             // 插件停用：只收宠物这张卡，官方那一题照旧挂着。
-            QUESTIONS.dismissActive()
+            PENDING.dismissActive()
           }
         })
 

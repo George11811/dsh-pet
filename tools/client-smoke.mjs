@@ -493,14 +493,14 @@ function createFakeOfficial() {
   const asked = []
   let focusCalls = 0
   let seq = 0
-  const ask = (questions, sessionId) => {
+  /** 造一条官方 pending 互动（问答 / 审批共用登记和 answer 语义）。 */
+  const publish = (sessionId, prefix, fields) => {
     seq += 1
     let resolveResult
     const record = {
       sessionId,
-      key: `question:${seq}`,
-      kind: 'question',
-      questions,
+      ...fields,
+      key: `${prefix}:${seq}`,
       answered: false,
       payload: null,
       result: new Promise((resolve) => {
@@ -508,7 +508,7 @@ function createFakeOfficial() {
       }),
     }
     record.answer = (payload) => {
-      if (record.answered) return Promise.reject(new Error('pending question is already settled'))
+      if (record.answered) return Promise.reject(new Error('pending interaction is already settled'))
       record.answered = true
       record.payload = payload
       answered.push(payload)
@@ -521,11 +521,17 @@ function createFakeOfficial() {
     asked.push(record)
     return record
   }
+  /** 官方 PendingQuestion：key 形如 question:3 */
+  const ask = (questions, sessionId) => publish(sessionId, 'question', { kind: 'question', questions })
+  /** 官方 PendingApproval：key 形如 approval:2，answer('allowed-once' | 'rejected') */
+  const askApproval = (request, sessionId) =>
+    publish(sessionId, 'approval', { kind: 'approval', toolName: request.toolName, reason: request.reason })
   return {
     status,
     answered,
     asked,
     ask,
+    askApproval,
     uiSession: { sessionStatus: { getSnapshot: () => status, subscribe: () => () => {} } },
     conversation: { input: { for: () => ({ focus: () => { focusCalls += 1 } }) } },
     focusCalls: () => focusCalls,
@@ -783,12 +789,12 @@ if (questionHandler === undefined) {
         this.scrolled += 1
       },
     }
-    const domCard = { querySelector: (selector) => (selector === 'textarea' ? domField : null) }
     const domQueries = []
     globalThis.document = {
+      // 新代码用一次性选择器 [data-question-key="…"] textarea，直接拿到焦点目标
       querySelector: (selector) => {
         domQueries.push(selector)
-        return selector.includes('data-question-key') ? domCard : null
+        return selector.includes('data-question-key') && selector.includes('textarea') ? domField : null
       },
     }
     const focusBeforeDom = fake.focusCalls()
@@ -842,9 +848,9 @@ if (questionHandler === undefined) {
         this.focused += 1
       },
     }
-    const switchCard = { querySelector: (selector) => (selector === 'textarea' ? switchField : null) }
     let cardVisible = false
-    globalThis.document = { querySelector: () => (cardVisible ? switchCard : null) }
+    // 切过去之后卡片才挂载：选择器命中就返回那个可聚焦的 textarea
+    globalThis.document = { querySelector: () => (cardVisible ? switchField : null) }
     switchButton.props.onClick()
     const stillThere = textOf(draw(switchRoot)).includes('切过去再自己填')
     cardVisible = true
@@ -894,6 +900,109 @@ if (questionHandler === undefined) {
       hiddenRes === TIMEOUT ? '超时' : JSON.stringify(hiddenRes),
     ])
   }
+}
+
+// ── 7. 请求权限（approval/request）：同一套打法，允许一次 / 拒绝 ─────────────
+// 审批是另一条瀑布，官方 PendingApproval 的 key 是 approval:N、answer 收 'allowed-once' | 'rejected'。
+// 这儿验：卡是否渲染出工具名/原因/两个按钮；点了是不是真的交给官方；官方卡是否跟着撤；
+// 拿不到官方那条 pending 时是不是完全不参与。
+const approveFake = createFakeOfficial()
+const { Root: approveRoot, handlers: approveHandlers } = await loadClient(path.join(packageRoot, 'lib', 'client.js'), {
+  tag: 'approvals',
+  sessions: { scopeOf: () => 'sess-appr' },
+  uiSession: approveFake.uiSession,
+  conversation: approveFake.conversation,
+})
+const approveHandler = (approveHandlers.get('approval/request') || [])[0]
+const approveLabels = [
+  '审批卡渲染出工具名 + 原因 + 两个按钮',
+  '点「允许一次」→ 交给官方 answer("allowed-once")，官方卡跟着撤',
+  '点「拒绝」→ 交给官方 answer("rejected")',
+  '审批拿不到官方 pending 时不渲染也不抢答',
+]
+if (approveHandler === undefined) {
+  for (const label of approveLabels) cases.push([label, false, '没有注册 approval/request handler'])
+} else {
+  draw(approveRoot)
+  let nextCount = 0
+  const call = (request) => {
+    let record = null
+    const result = approveHandler.call({}, request, () => {
+      nextCount += 1
+      record = approveFake.askApproval(request, 'sess-appr')
+      return record.result
+    })
+    return { result, record: () => record }
+  }
+
+  // ① 渲染：工具名、原因、两个按钮，且 next() 被调用（官方那条路没被顶掉）
+  const shellRequest = { toolName: 'run_shell', callId: 'call-1', reason: '要跑一段命令清临时文件' }
+  const shell = call(shellRequest)
+  const approveTree = draw(approveRoot)
+  const approveText = textOf(approveTree)
+  cases.push([
+    '审批卡渲染出工具名 + 原因 + 两个按钮',
+    nextCount === 1 &&
+      approveText.includes('run_shell') &&
+      approveText.includes('要跑一段命令清临时文件') &&
+      buttonsWithText(approveTree, '允许一次').length > 0 &&
+      buttonsWithText(approveTree, '拒绝').length > 0,
+    `next=${nextCount} ${approveText.slice(0, 50)}`,
+  ])
+
+  // ② 允许一次：替官方 answer('allowed-once') → 官方卡撤下、结果回到 Host
+  const allowButton = buttonsWithText(approveTree, '允许一次').find(
+    (node) => typeof node.props.onClick === 'function',
+  )
+  if (allowButton === undefined) {
+    cases.push(['点「允许一次」→ 交给官方 answer("allowed-once")，官方卡跟着撤', false, '找不到按钮'])
+  } else {
+    allowButton.props.onClick()
+    const allowPayload = await settleWithin(shell.result, 300)
+    await flush()
+    const leftover = textOf(draw(approveRoot))
+    cases.push([
+      '点「允许一次」→ 交给官方 answer("allowed-once")，官方卡跟着撤',
+      allowPayload === 'allowed-once' &&
+        shell.record().payload === 'allowed-once' &&
+        approveFake.status.has('sess-appr') === false &&
+        !leftover.includes('run_shell'),
+      `payload=${JSON.stringify(allowPayload)} pending=${approveFake.status.size}`,
+    ])
+  }
+
+  // ③ 拒绝：没有 reason 时给一句兜底说明
+  const rm = call({ toolName: 'rm_rf', reason: '' })
+  const rmTree = draw(approveRoot)
+  const rmText = textOf(rmTree)
+  const rejectButton = buttonsWithText(rmTree, '拒绝').find((node) => typeof node.props.onClick === 'function')
+  if (rejectButton === undefined) {
+    cases.push(['点「拒绝」→ 交给官方 answer("rejected")', false, '找不到按钮'])
+  } else {
+    rejectButton.props.onClick()
+    const rejectPayload = await settleWithin(rm.result, 300)
+    cases.push([
+      '点「拒绝」→ 交给官方 answer("rejected")',
+      rejectPayload === 'rejected' &&
+        rm.record().payload === 'rejected' &&
+        rmText.includes('rm_rf') &&
+        rmText.includes('请求越权执行'),
+      `payload=${JSON.stringify(rejectPayload)} 兜底说明=${rmText.includes('请求越权执行')}`,
+    ])
+  }
+  await flush()
+
+  // ④ 拿不到官方 pending（比如我们排在官方后面）：不渲染、不抢答，原样透传
+  const orphan = await settleWithin(
+    approveHandler.call({}, { toolName: 'sudo_thing' }, () => Promise.resolve('allowed-once')),
+    300,
+  )
+  const orphanText = textOf(draw(approveRoot))
+  cases.push([
+    '审批拿不到官方 pending 时不渲染也不抢答',
+    orphan === 'allowed-once' && !orphanText.includes('sudo_thing'),
+    JSON.stringify(orphan),
+  ])
 }
 
 let failed = 0

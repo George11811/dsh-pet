@@ -5,6 +5,7 @@
  *   node tools/build-client.mjs --force            # 压缩包没变也重新解压
  *   node tools/build-client.mjs --strict           # 有池子名字没对上就失败退出
  *   node tools/build-client.mjs --res <目录> --assets <目录>
+ *   node tools/build-client.mjs --out <文件>       # 产物写到别处（默认 lib/client.js）
  *
  * 现在这个脚本不再是必需品：Host 半边在运行时也会扫同一份花名册
  * （GET <prefix>/__roster），面板里点「重扫 / 导入」就能加新宠物。
@@ -35,7 +36,9 @@ function flagValue(name) {
 const resRoot = path.resolve(flagValue('--res') ?? path.join(packageRoot, 'res'))
 const assetsRoot = path.resolve(flagValue('--assets') ?? path.join(packageRoot, 'assets'))
 const templatePath = path.join(packageRoot, 'src', 'client.template.js')
-const outputPath = path.join(packageRoot, 'lib', 'client.js')
+// --out：产物写到别处（默认还是 lib/client.js）。宿主进程会占着 lib/client.js 的句柄时，
+// 这个参数能把「新产物」写到新文件里，再拿它核对/替换。
+const outputPath = path.resolve(flagValue('--out') ?? path.join(packageRoot, 'lib', 'client.js'))
 const routePrefix = '/fish-pet'
 // 和 Host 半边共用同一个时长缓存：构建时算过一遍，运行时扫描就直接命中。
 const loopCacheFile = path.join(assetsRoot, '.fish-pet-loops.json')
