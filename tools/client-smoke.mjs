@@ -220,6 +220,12 @@ async function loadClient(file, options) {
       if (name === 'remote') return opts.remote === false ? undefined : remote
       if (name === 'sessions') return opts.sessions
       if (name === 'uiSession') return opts.uiSession
+      // 真 Cordis 里 `uiSession.sessionStatus` 是**独立服务**（点号是名字的一部分）：
+      // 按全名才取得到；从父服务上点 .sessionStatus 会被 associate 重定向、没 inject 就抛。
+      if (name === 'uiSession.sessionStatus') {
+        if (opts.sessionStatus !== undefined) return opts.sessionStatus
+        return opts.uiSession && opts.uiSession.sessionStatus
+      }
       if (name === 'conversation') return opts.conversation
       if (name === 'uiWorkspace') return opts.uiWorkspace
       return undefined
@@ -1003,6 +1009,71 @@ if (approveHandler === undefined) {
     orphan === 'allowed-once' && !orphanText.includes('sudo_thing'),
     JSON.stringify(orphan),
   ])
+}
+
+// ── 8. 点号服务：从父服务点 .sessionStatus 会抛 without inject ─────────────
+// 真实现里 `uiSession.sessionStatus` 是独立服务。没在 inject 里声明它时：
+//   ctx.get('uiSession').sessionStatus → 抛 cannot get property "uiSession.sessionStatus" without inject
+//   ctx.get('uiSession.sessionStatus') → 正常拿到（ctx.get 不需要 inject）
+// 用户报的就是第一条：整只宠物在 apply() 那一刻就没了。这里用「一读 .sessionStatus 就抛」
+// 的假父服务复现那条代理，断言宠物照样挂载、照样接官方那一道题。
+const dottedFake = createFakeOfficial()
+const throwingUiSession = {
+  get sessionStatus() {
+    throw new Error('cannot get property "uiSession.sessionStatus" without inject')
+  },
+}
+let dottedRoot = null
+let dottedHandlers = null
+let dottedError = ''
+try {
+  const loaded = await loadClient(path.join(packageRoot, 'lib', 'client.js'), {
+    tag: 'dotted-service',
+    sessions: { scopeOf: () => 'sess-dotted' },
+    uiSession: throwingUiSession,
+    sessionStatus: dottedFake.uiSession.sessionStatus,
+    conversation: dottedFake.conversation,
+  })
+  dottedRoot = loaded.Root
+  dottedHandlers = loaded.handlers
+} catch (error) {
+  dottedError = error instanceof Error ? error.message : String(error)
+}
+cases.push([
+  '点号服务按全名取（点父服务抛 without inject 也不挂）',
+  dottedRoot !== null,
+  dottedError === '' ? '挂载成功' : dottedError,
+])
+
+const dottedHandler = dottedHandlers === null ? undefined : (dottedHandlers.get('user-questions/request') || [])[0]
+if (dottedRoot === null || dottedHandler === undefined) {
+  cases.push(['点号服务：官方那道题照样接到宠物这边', false, '没挂上 / 没注册 handler'])
+} else {
+  draw(dottedRoot)
+  const dottedRequest = {
+    questions: [{ id: 'q-dotted', question: '点号服务下这题还接吗？', options: [{ label: '甲' }] }],
+  }
+  let dottedRecord = null
+  const dottedResult = dottedHandler.call({}, dottedRequest, () => {
+    dottedRecord = dottedFake.ask(dottedRequest.questions, 'sess-dotted')
+    return dottedRecord.result
+  })
+  const dottedTree = draw(dottedRoot)
+  const dottedText = textOf(dottedTree)
+  const dottedButton = buttonsWithText(dottedTree, '甲').find((node) => typeof node.props.onClick === 'function')
+  if (dottedButton !== undefined) dottedButton.props.onClick()
+  const dottedPayload = await settleWithin(dottedResult, 300)
+  cases.push([
+    '点号服务：官方那道题照样接到宠物这边',
+    dottedText.includes('点号服务下这题还接吗') &&
+      dottedPayload !== TIMEOUT &&
+      dottedRecord !== null &&
+      dottedRecord.answered === true,
+    dottedText.includes('点号服务下这题还接吗') ? JSON.stringify(dottedPayload) : '宠物没渲染这一题',
+  ])
+  if (dottedRecord !== null && dottedRecord.answered !== true) {
+    dottedRecord.answer({ answers: [{ id: 'q-dotted', selected: ['甲'] }] })
+  }
 }
 
 let failed = 0
